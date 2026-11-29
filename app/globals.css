@@ -1,0 +1,24 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root { color-scheme: light; }
+body { @apply bg-slate-50 text-slate-900 antialiased; font-feature-settings: "tnum" 1; }
+@layer components {
+.card { @apply bg-white rounded-xl border border-slate-200 shadow-sm; }
+.btn { @apply inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition disabled:opacity-50 disabled:cursor-not-allowed; }
+.btn-primary { @apply btn bg-blue-700 text-white hover:bg-blue-800; }
+.btn-ghost { @apply btn text-slate-700 hover:bg-slate-100 border border-slate-200 bg-white; }
+.btn-danger { @apply btn bg-rose-600 text-white hover:bg-rose-700; }
+.input { @apply rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/40 focus:border-blue-500; }
+.th { @apply px-3 py-2 text-left text-[11px] font-semibold uppercase tracking-wide text-slate-500 whitespace-nowrap; }
+.td { @apply px-3 py-2 text-sm whitespace-nowrap; }
+.chip { @apply inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium; }
+}
+.prose-chat p { @apply my-1.5; }
+.prose-chat ul { @apply list-disc pl-5 my-1.5; }
+.prose-chat ol { @apply list-decimal pl-5 my-1.5; }
+.prose-chat table { @apply my-2 text-xs border-collapse; }
+.prose-chat th, .prose-chat td { @apply border border-slate-200 px-2 py-1 text-left; }
+.prose-chat code { @apply bg-slate-100 px-1 rounded text-[12px]; }
+.prose-chat strong { @apply font-semibold; }
