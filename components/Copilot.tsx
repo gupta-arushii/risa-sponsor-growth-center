@@ -86,7 +86,7 @@ export default function Copilot({ asOf, latest, configured, onChanged, prefill, 
                     <ul className="mt-1 space-y-0.5">
                       {m.tool_calls.map((t, j) => <li key={j} className="break-all font-mono">{t.ok ? '✓' : '✗'} {t.name}({JSON.stringify(t.args)}){t.rows != null ? ` → ${t.rows} rows` : ''}{t.error ? ` — ${t.error}` : ''}</li>)}
                     </ul>
-                    {m.model && <p className="mt-1">Model: {m.model}{m.debug?.elapsed_ms ? ` · ${(m.debug.elapsed_ms / 1000).toFixed(1)}s` : ''}{m.debug?.attempts?.some((a: any) => !a.ok) ? ` · fallbacks: ${m.debug.attempts.filter((a: any) => !a.ok).map((a: any) => `${a.model} (${a.status ?? 'err'})`).join(', ')}` : ''}</p>}
+                    {m.model && <p className="mt-1">Model: {m.model}{m.debug?.elapsed_ms ? ` · ${(m.debug.elapsed_ms / 1000).toFixed(1)}s` : ''}{m.debug?.attempts?.some((a: any) => a.ok === false) ? ` · fallbacks: ${m.debug.attempts.filter((a: any) => a.ok === false).map((a: any) => `${a.model} (${a.status ?? 'err'})`).join(', ')}` : ''}</p>}
                   </details>
                 )}
                 {m.proposals && m.proposals.map((p) => {

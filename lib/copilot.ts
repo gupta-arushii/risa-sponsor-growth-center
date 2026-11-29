@@ -1,7 +1,7 @@
 // Growth Copilot: Gemini function-calling over the live database.
 // Numbers come only from tools (engine, read-only SQL, calculator). Writes are proposals
 // that the user must confirm in the UI before anything is saved.
-import { pool } from './db';
+import { pool, q } from './db';
 import { loadData, snapshot, latestDataDate, type Data, OPEN_STAGES, STAGES, inr } from './engine';
 import { planModel, planScenario } from './plan';
 import { calculate } from './calc';
@@ -227,20 +227,54 @@ function istStr(v: any) {
 
 // Model choice: Google retires model names over time (e.g. 2.5 models are closed to new keys), so the
 // app asks the API which models this key can use and prefers the newest stable Flash model, then
-// the Flash alias, then Flash-Lite. Failing models are skipped for a while (see markBad).
+// the Flash alias, then Flash-Lite. Model health (recent success / failure) is shared through Postgres.
 const STATIC_FALLBACKS = ['gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-flash-latest', 'gemini-3.5-flash-lite', 'gemini-flash-lite-latest'];
 declare global {
   var __geminiBad: Map<string, number> | undefined;
   var __geminiModels: { at: number; list: string[] } | undefined;
   var __geminiNoThinkCfg: Set<string> | undefined;
 }
-const bad = () => (global.__geminiBad ??= new Map<string, number>());
 const noThink = () => (global.__geminiNoThinkCfg ??= new Set<string>());
-function markBad(model: string, status: number | null, message: string) {
-  const ms = status === 429 ? (/limit: 0|per day|PerDay/i.test(message) ? 30 * 60_000 : 90_000) : status === 504 || status === 503 ? 2 * 60_000 : 10 * 60_000;
-  bad().set(model, Date.now() + ms);
-}
 const version = (n: string) => parseFloat(/^gemini-(\d+(?:\.\d+)?)-/.exec(n)?.[1] ?? '0');
+const FRESH_MS = 20 * 60_000;
+
+// Model health is shared by all serverless instances through Postgres, so a model that is
+// overloaded or retired is skipped everywhere and the first working model is used straight away.
+function badForMs(status: number | null, message: string) {
+  if (status === 404) return 24 * 3600_000;
+  if (status === 429) return /limit: 0|per day|PerDay/i.test(message) ? 60 * 60_000 : 2 * 60_000;
+  if (status === 503 || status === 504) return 5 * 60_000;
+  return 10 * 60_000;
+}
+async function recordHealth(model: string, ok: boolean, status: number | null = null, message = '') {
+  try {
+    await q(`insert into model_health (model, last_ok_at, bad_until, last_error, updated_at)
+             values ($1, case when $2 then now() end, case when $2 then null else now() + make_interval(secs => $3::double precision) end, $4, now())
+             on conflict (model) do update set last_ok_at = case when $2 then now() else model_health.last_ok_at end,
+               bad_until = case when $2 then null else now() + make_interval(secs => $3::double precision) end, last_error = $4, updated_at = now()`,
+      [model, ok, ok ? 0 : badForMs(status, message) / 1000, ok ? null : `${status ?? ''} ${message}`.slice(0, 200)]);
+  } catch { /* health tracking is best-effort */ }
+}
+async function getHealth() {
+  const m = new Map<string, { ok: number; bad: number }>();
+  try {
+    const rows = await q<any>('select model, extract(epoch from last_ok_at) * 1000 as ok, extract(epoch from bad_until) * 1000 as bad from model_health');
+    for (const r of rows) m.set(r.model, { ok: Number(r.ok) || 0, bad: Number(r.bad) || 0 });
+  } catch { /* ignore */ }
+  return m;
+}
+async function probe(models: string[]) {
+  const res = await Promise.all(models.map(async (m) => {
+    const t0 = Date.now();
+    try { await gemini(m, { contents: [{ role: 'user', parts: [{ text: 'Reply with OK.' }] }], generationConfig: generationConfig(m) }, 6000); await recordHealth(m, true); return { model: m, ok: true, ms: Date.now() - t0 }; }
+    catch (e: any) {
+      if (e.status === 400 && /thinking/i.test(String(e.message))) noThink().add(m);
+      await recordHealth(m, false, e.status ?? null, String(e.message)); return { model: m, ok: false, status: e.status ?? null, ms: Date.now() - t0, error: String(e.message).slice(0, 160) };
+    }
+  }));
+  await recordHealth('__probe__', true);
+  return res;
+}
 
 async function availableModels(): Promise<string[] | null> {
   const key = process.env.GEMINI_API_KEY;
@@ -261,19 +295,31 @@ async function availableModels(): Promise<string[] | null> {
 function rankModels(avail: string[] | null): string[] {
   if (!avail) return STATIC_FALLBACKS;
   const flash = avail.filter((n) => /^gemini-\d+(\.\d+)?-flash$/.test(n)).sort((a, b) => version(b) - version(a));
+  const preview = avail.filter((n) => /^gemini-\d+(\.\d+)?-flash-preview$/.test(n) && version(n) >= 3).sort((a, b) => version(b) - version(a));
   const lite = avail.filter((n) => /^gemini-\d+(\.\d+)?-flash-lite$/.test(n)).sort((a, b) => version(b) - version(a));
-  const ranked = [...flash.slice(0, 3), 'gemini-flash-latest', ...lite.slice(0, 2), 'gemini-flash-lite-latest'].filter((n) => avail.includes(n));
+  const ranked = [...flash.slice(0, 3), ...preview.slice(0, 1), 'gemini-flash-latest', ...lite.slice(0, 2), 'gemini-flash-lite-latest'].filter((n) => avail.includes(n));
   return ranked.length ? ranked : STATIC_FALLBACKS;
 }
 
 async function modelOrder(preferred?: string) {
   const avail = await availableModels();
   const ranked = rankModels(avail);
-  const first = [preferred && /flash/.test(preferred) && (!avail || avail.includes(preferred)) ? preferred : null, process.env.GEMINI_MODEL].filter(Boolean) as string[];
-  const all = [...new Set([...first, ...ranked])];
+  let health = await getHealth();
   const now = Date.now();
-  const ok = all.filter((m) => (bad().get(m) ?? 0) < now);
-  return ok.length ? ok : all;
+  const isBad = (m: string) => (health.get(m)?.bad ?? 0) > Date.now();
+  const isFresh = (m: string) => (health.get(m)?.ok ?? 0) > now - FRESH_MS && !isBad(m);
+  const best = ranked.find((m) => !isBad(m));
+  const lastProbe = health.get('__probe__')?.ok ?? 0;
+  // Probe in parallel (max ~6 s) when no model is known to work, or every 10 min if a better model might be back.
+  if (!ranked.some(isFresh) || (best && !isFresh(best) && now - lastProbe > 10 * 60_000)) {
+    await probe(ranked.filter((m) => !isBad(m)).slice(0, 8));
+    health = await getHealth();
+  }
+  const fresh = ranked.filter(isFresh);
+  const rest = ranked.filter((m) => !isFresh(m) && !isBad(m));
+  const pin = [preferred && /flash/.test(preferred) && (!avail || avail.includes(preferred)) ? preferred : null, process.env.GEMINI_MODEL].filter(Boolean) as string[];
+  const order = [...new Set([...pin, ...fresh, ...rest])];
+  return { order: order.length ? order : ranked, fresh: new Set(fresh) };
 }
 
 async function gemini(model: string, body: any, timeoutMs: number) {
@@ -313,14 +359,18 @@ export async function chat(messages: { role: 'user' | 'assistant'; text: string 
   const contents: any[] = messages.slice(-16).map((m) => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.text }] }));
   const toolLog: any[] = [];
   const attempts: any[] = [];
-  const models = await modelOrder(preferredModel);
+  const { order: models, fresh } = await modelOrder(preferredModel);
+  let recorded = false;
+  let nudged = false;
+  let forceFinal = false;
+  const baseLen = contents.length;
   let modelIdx = 0;
   const sys = systemPrompt(data, asOf);
   const done = (reply: string) => ({ reply, tool_calls: toolLog, proposals: ctx.proposals, model: models[modelIdx], as_of: asOf, debug: { attempts, elapsed_ms: Date.now() - started } });
 
   for (let step = 0; step < 8; step++) {
     const remaining = BUDGET_MS - (Date.now() - started);
-    const finalOnly = remaining < 14_000 || step === 7;
+    const finalOnly = forceFinal || remaining < 14_000 || step === 7;
     let res: any;
     for (;;) {
       const model = models[modelIdx];
@@ -332,16 +382,23 @@ export async function chat(messages: { role: 'user' | 'assistant'; text: string 
           tools: [{ functionDeclarations: TOOL_DECLARATIONS }],
           toolConfig: finalOnly ? { functionCallingConfig: { mode: 'NONE' } } : undefined,
           generationConfig: generationConfig(model),
-        }, Math.min(20_000, left));
+        }, Math.min(fresh.has(model) ? 20_000 : 8_000, left));
         attempts.push({ model, step, ok: true, ms: Date.now() - t0 });
+        if (!recorded) { recorded = true; await recordHealth(model, true); }
         break;
       } catch (e: any) {
         attempts.push({ model, step, ok: false, status: e.status ?? null, ms: Date.now() - t0, error: String(e.message).slice(0, 160) });
         if (e.status === 400 && /thinking/i.test(String(e.message)) && !noThink().has(model)) { noThink().add(model); continue; }
-        if (e.code !== 'no_key') markBad(model, e.status ?? null, String(e.message));
+        if (e.code !== 'no_key') await recordHealth(model, false, e.status ?? null, String(e.message));
         const modelIssue = e.status === 400 && /model|not found|not supported/i.test(String(e.message));
         const retryable = e.status === 404 || e.status === 429 || e.status === 500 || e.status === 503 || e.status === 504 || modelIssue;
-        if (retryable && modelIdx < models.length - 1 && Date.now() - started < BUDGET_MS - 6_000) { modelIdx++; continue; }
+        if (retryable && modelIdx < models.length - 1 && Date.now() - started < BUDGET_MS - 6_000) {
+          modelIdx++;
+          // Never mix models inside one tool-use exchange (thought signatures are model-specific):
+          // restart the exchange cleanly with the next model.
+          if (contents.length > baseLen) { contents.splice(baseLen); ctx.proposals.length = 0; attempts.push({ model: models[modelIdx], step, ok: null, note: 'restarted exchange with fallback model' }); }
+          continue;
+        }
         if (e.status === 429) throw Object.assign(new Error('The Gemini free-tier rate limit was reached for every available model. Wait a minute and try again.'), { status: 429 });
         if (e.code === 'no_key') throw e;
         throw Object.assign(new Error(`Gemini request failed: ${e.message}`), { status: 502 });
@@ -352,7 +409,15 @@ export async function chat(messages: { role: 'user' | 'assistant'; text: string 
     const calls = parts.filter((p) => p.functionCall);
     if (!calls.length || finalOnly) {
       const text = parts.filter((p) => p.text && !p.thought).map((p) => p.text).join('').trim();
-      return done(text || (cand?.finishReason ? `The model stopped (${cand.finishReason}) without an answer. Please rephrase.` : 'No answer returned. Please try again.'));
+      if (!text && !nudged && Date.now() - started < BUDGET_MS - 8_000) {
+        // Some models occasionally end a tool exchange with an empty message: ask once more for the answer.
+        nudged = true; forceFinal = true;
+        const last = contents[contents.length - 1];
+        const nudge = { text: 'Write the final answer to my question now, using only the tool results above.' };
+        if (last?.role === 'user') last.parts = [...last.parts, nudge]; else contents.push({ role: 'user', parts: [nudge] });
+        continue;
+      }
+      return done(text || 'The model returned an empty answer. Please ask again (the data tools ran fine; see "Data used").');
     }
     contents.push(cand.content);
     const responses = [];
@@ -374,14 +439,9 @@ export async function diagnoseModels(extra: string[] = []) {
   const key = process.env.GEMINI_API_KEY;
   if (!key) return { key_set: false };
   const avail = await availableModels();
-  const order = await modelOrder();
-  const candidates = [...new Set([...order, ...extra.filter((m) => /^[a-z0-9.\-]+$/i.test(m)).slice(0, 4)])].slice(0, 9);
-  const tests = await Promise.all(candidates.map(async (m) => {
-    const t0 = Date.now();
-    try {
-      await gemini(m, { contents: [{ role: 'user', parts: [{ text: 'Reply with OK.' }] }], generationConfig: generationConfig(m) }, 15_000);
-      return { model: m, ok: true, ms: Date.now() - t0 };
-    } catch (e: any) { return { model: m, ok: false, status: e.status ?? null, ms: Date.now() - t0, error: String(e.message).slice(0, 200) }; }
-  }));
-  return { key_set: true, configured_model: process.env.GEMINI_MODEL ?? null, preference_order: order, flash_models_available: (avail ?? []).filter((n) => /flash/.test(n)), tests };
+  const ranked = rankModels(avail);
+  const candidates = [...new Set([...ranked, ...extra.filter((m) => /^[a-z0-9.\-]+$/i.test(m)).slice(0, 4)])].slice(0, 10);
+  const tests = await probe(candidates);
+  const { order } = await modelOrder();
+  return { key_set: true, configured_model: process.env.GEMINI_MODEL ?? null, preference_order_now: order, flash_models_available: (avail ?? []).filter((n) => /flash/.test(n)), tests };
 }

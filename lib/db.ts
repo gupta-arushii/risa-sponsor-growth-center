@@ -70,6 +70,7 @@ create table if not exists activations (activation_id text primary key, brand_id
 create table if not exists payments (payment_id text primary key, opportunity_id text not null, amount_inr numeric not null, paid_at timestamptz not null, note text, recorded_at timestamptz not null default now());
 create table if not exists tasks (task_id text primary key, title text not null, description text, owner_id text, owner_name text, due_date date, status text not null default 'todo', priority text not null default 'medium', related_type text, related_id text, created_by text not null default 'user', created_at timestamptz not null default now(), updated_at timestamptz not null default now());
 create table if not exists assumptions (key text primary key, label text not null, base numeric, stretch numeric, unit text, kind text not null, evidence text, group_name text not null, sort int not null default 0, updated_at timestamptz);
+create table if not exists model_health (model text primary key, last_ok_at timestamptz, bad_until timestamptz, last_error text, updated_at timestamptz not null default now());
 create table if not exists audit_log (id serial primary key, at timestamptz not null default now(), actor text not null, action text not null, entity text, entity_id text, details jsonb);
 
 create or replace view v_interactions as select distinct on (interaction_id) * from interactions order by interaction_id, row_id;
