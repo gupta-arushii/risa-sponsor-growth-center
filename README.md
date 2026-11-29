@@ -6,7 +6,7 @@ Submitted by **Arushi Gupta**
 > Goal: maximise the **sponsorship cash collected before the festival**.
 > Deliverables: a 3-slide strategy PDF, this working product (dashboard + campaign/task management + embedded AI copilot), and this README.
 
-- **Live app:** `https://<your-vercel-project>.vercel.app` (replace after deploying)
+- **Live app:** https://risa-sponsor-growth-center-theta.vercel.app (public; no login)
 - **Stack:** Next.js 15 (React 19, TypeScript) on Vercel · Postgres on Neon (added from Vercel Storage) · Google Gemini API (function calling) · Recharts · Tailwind CSS
 - **Data:** the provided `Sponsor Dataset.xlsx` (synthetic CampusFest 2025, 15 Jan – 20 Apr 2025), loaded unchanged on first run. A **Reset** button restores it at any time.
 
@@ -185,6 +185,7 @@ Always-on guardrails in the product: deals idle for **14+ days** are flagged (20
 3. In the project: **Storage → Create Database → Neon (Postgres)**, connect it to the project. This sets `DATABASE_URL` automatically.
 4. **Settings → Environment Variables:** add `GEMINI_API_KEY` (from Google AI Studio). Optional: `GEMINI_MODEL` (default `gemini-2.5-flash`, with automatic fallbacks).
 5. **Redeploy.** On first request the app creates its tables and loads the original dataset.
+6. Optional check: open `/api/diag` to see which Gemini models the key can use (model names and status only; the key is never shown). The copilot automatically skips models that are rate-limited or unavailable.
 
 **Run locally**
 ```bash

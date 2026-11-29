@@ -355,6 +355,8 @@ export function snapshot(d: Data, asOf: string) {
     confirmed_value_inr: cashConfirmed + inKindConfirmed,
     confirmed_cash_inr: cashConfirmed,
     confirmed_in_kind_inr: inKindConfirmed,
+    confirmed_cash_deals: confirmed.filter((o) => o.support_type === 'cash').length,
+    confirmed_in_kind_deals: confirmed.filter((o) => o.support_type !== 'cash').length,
     cash_received_recorded_inr: received,
     cash_received_before_fest_recorded_inr: receivedBeforeFest,
     payments_recorded: payments.length,

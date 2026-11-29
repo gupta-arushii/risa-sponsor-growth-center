@@ -63,7 +63,8 @@ export async function executeTool(name: string, args: any, ctx: Ctx): Promise<an
   switch (name) {
     case 'get_overview': {
       const s = snap();
-      return { as_of: s.as_of, event: s.event, kpis: s.kpis, funnel: s.funnel, target: s.target, forecast: s.forecast, qualification_status_counts: s.qualification_status_counts, insights: s.insights.map((i: any) => ({ title: i.title, detail: i.detail })), data_quality: s.data_quality,
+      const { history: _h, ...target } = (s.target ?? {}) as any;
+      return { as_of: s.as_of, event: s.event, kpis: s.kpis, funnel: s.funnel.map((f: any) => ({ step: f.label, value: f.value, unit: f.unit })), target: s.target ? target : null, target_versions: s.target?.history ?? [], forecast: s.forecast, qualification_status_counts: s.qualification_status_counts, insights: s.insights.map((i: any) => i.title), data_quality: s.data_quality,
         caveats: ['confirmed_value_inr is a reported partnership value, not cash received', 'in-kind value is not cash', 'positive replies and meetings do not imply qualification', 'campaign attribution is observational (no causal uplift)', 'cash collected is only known from recorded payments; anything else is an estimate using the collection-rate assumption'] };
     }
     case 'get_campaign_performance': {
@@ -83,8 +84,9 @@ export async function executeTool(name: string, args: any, ctx: Ctx): Promise<an
       if (args?.campaign) rows = rows.filter((o) => o.sponsor_campaign_id.toLowerCase() === String(args.campaign).toLowerCase() || like(o.campaign_name, args.campaign));
       if (args?.stalled_only) rows = rows.filter((o) => o.stalled);
       return { as_of: s.as_of, count: rows.length, total_proposed_inr: rows.reduce((a, o) => a + o.proposed_value_inr, 0), total_confirmed_inr: rows.reduce((a, o) => a + o.confirmed_value_inr, 0),
-        rows: rows.slice(0, 80).map((o) => ({ opportunity_id: o.opportunity_id, brand: o.brand_name, industry: o.industry, stage: o.stage, support_type: o.support_type, proposed_value_inr: o.proposed_value_inr, confirmed_value_inr: o.confirmed_value_inr, paid_inr: o.paid_inr, owner: o.owner_name, campaign: o.campaign_name, channel_group: o.channel_group, created: new Date(o.created_ms).toISOString().slice(0, 10), days_since_last_change: o.age_days ?? null, stalled: o.stalled ?? null, win_probability: o.win_probability ?? null })),
-        stage_probabilities: s.stage_probabilities };
+        rows_shown: Math.min(rows.length, 60),
+        rows: rows.slice(0, 60).map((o) => ({ id: o.opportunity_id, brand: o.brand_name, industry: o.industry, stage: o.stage, type: o.support_type, proposed_inr: o.proposed_value_inr, confirmed_inr: o.confirmed_value_inr, paid_inr: o.paid_inr, owner: o.owner_name, campaign: o.sponsor_campaign_id, group: o.channel_group, last_change: new Date(o.last_change_ms + 19800000).toISOString().slice(0, 10), idle_days: o.age_days ?? null, stalled: o.stalled ?? null, p_win: o.win_probability ?? null })),
+        note: 'p_win = empirical P(confirm | stage, channel group) from deals closed by as_of, x stall discount for stalled deals; 0 after the festival starts.' };
     }
     case 'get_breakdown': {
       const s = snap();
@@ -124,7 +126,7 @@ export async function executeTool(name: string, args: any, ctx: Ctx): Promise<an
       return { as_of: s.as_of, saved: false, unknown_ids: unknown, assumptions: { collection_rate: rate, note: 'collection rate is an assumption; win/lose are hypothetical' }, current, scenario,
         delta: Object.fromEntries(Object.keys(scenario).map((k) => [k, Math.round(((scenario as any)[k] - (current as any)[k]) * 10) / 10])) };
     }
-    case 'get_plan_model': return planModel(ctx.data);
+    case 'get_plan_model': { const pm: any = planModel(ctx.data); return { ...pm, assumptions: pm.assumptions.map((a: any) => ({ ...a, evidence: String(a.evidence ?? '').slice(0, 160) })), base: { totals: pm.base.totals, capacity: pm.base.capacity, segments: pm.base.segments.map((x: any) => ({ segment: x.label, prospects: x.prospects, conversations: x.conversations, proposals: x.proposals, signed: x.signed, avg_deal_inr: x.avg_deal_inr, signed_value_inr: x.signed_value_inr })) }, stretch: { totals: pm.stretch.totals, capacity: pm.stretch.capacity, segments: pm.stretch.segments.map((x: any) => ({ segment: x.label, prospects: x.prospects, conversations: x.conversations, proposals: x.proposals, signed: x.signed, avg_deal_inr: x.avg_deal_inr, signed_value_inr: x.signed_value_inr })) } }; }
     case 'list_tasks': {
       let rows = ctx.data.tasks as any[];
       if (args?.status) rows = args.status === 'open' ? rows.filter((t) => t.status !== 'done') : rows.filter((t) => t.status === args.status);
@@ -194,7 +196,7 @@ CONTEXT
 - Sponsor campaigns: ${camps}. Warm channels = introduction, web_inbound. Cold = email, linkedin.
 
 HOW TO ANSWER
-1. Every number you state must come from a tool result in this conversation (get_* tools, run_sql, or calculate). Never do arithmetic in your head: use calculate for ratios, sums, differences and percentages. Never invent records, names, dates or values.
+1. Every number you state must come from a tool result in this conversation (get_* tools, run_sql, or calculate). If a number you want is not in a tool result, get it with run_sql or calculate, or say you do not have it. Never do arithmetic in your head: use calculate for ratios, sums, differences and percentages. Never invent records, counts, names, dates or values.
 2. Always say which as-of date your numbers refer to. If the user names a date, pass it as as_of. Point-in-time rule: later records must not leak into earlier dates.
 3. Separate EVIDENCE (what the data shows, with record ids such as O012 or SC05 where useful) from ASSUMPTIONS (collection rate, stall threshold, budgets, plan-model inputs; they are labelled in tool results) and from your INTERPRETATION or hypotheses.
 4. Know the limits of this data and say so plainly when a question cannot be answered: there are no bank receipts unless recorded in payments (confirmed value is NOT cash collected); in-kind value is not cash; campaign spend is a planning assumption, not actuals; positive replies or meetings do not mean a brand is qualified; activations link sponsors to attendee campaigns but say nothing about attendance uplift (the attendee dataset is not loaded here); there is no data on sponsor satisfaction, competitor fests, brand budgets, contract terms or reasons for losses beyond the recorded stage. When evidence is insufficient, say what data would be needed and offer the closest answer the data does support.
@@ -224,45 +226,91 @@ function istStr(v: any) {
 }
 
 const MODEL_FALLBACKS = ['gemini-2.5-flash', 'gemini-flash-latest', 'gemini-2.5-flash-lite', 'gemini-flash-lite-latest'];
+declare global { var __geminiBad: Map<string, number> | undefined; }
+const bad = () => (global.__geminiBad ??= new Map<string, number>());
+function markBad(model: string, status: number | null, message: string) {
+  // Skip a model that just failed for a while, so later questions go straight to one that works.
+  const ms = status === 429 ? (/limit: 0|per day|PerDay/i.test(message) ? 30 * 60_000 : 90_000) : status === 504 ? 3 * 60_000 : 10 * 60_000;
+  bad().set(model, Date.now() + ms);
+}
+function modelOrder() {
+  const all = [...new Set([process.env.GEMINI_MODEL, ...MODEL_FALLBACKS].filter(Boolean) as string[])];
+  const now = Date.now();
+  const ok = all.filter((m) => (bad().get(m) ?? 0) < now);
+  return ok.length ? ok : all;
+}
 
-async function gemini(model: string, body: any) {
+async function gemini(model: string, body: any, timeoutMs: number) {
   const key = process.env.GEMINI_API_KEY;
   if (!key) throw Object.assign(new Error('GEMINI_API_KEY is not set on the server. Add it in Vercel > Settings > Environment Variables and redeploy.'), { code: 'no_key' });
-  const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
-    method: 'POST', headers: { 'content-type': 'application/json', 'x-goog-api-key': key }, body: JSON.stringify(body),
-  });
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw Object.assign(new Error(j?.error?.message ?? `Gemini HTTP ${r.status}`), { status: r.status });
-  return j;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), Math.max(3000, timeoutMs));
+  try {
+    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-goog-api-key': key }, body: JSON.stringify(body), signal: ctrl.signal,
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw Object.assign(new Error(j?.error?.message ?? `Gemini HTTP ${r.status}`), { status: r.status });
+    return j;
+  } catch (e: any) {
+    if (e?.name === 'AbortError') throw Object.assign(new Error(`timed out after ${Math.round(timeoutMs / 1000)}s`), { status: 504 });
+    throw e;
+  } finally { clearTimeout(timer); }
+}
+
+function generationConfig(model: string) {
+  // Bound "thinking" on 2.5 models so multi-step tool use stays inside the serverless time limit.
+  return model.includes('2.5') ? { temperature: 0.2, thinkingConfig: { thinkingBudget: model.includes('lite') ? 0 : 512 } } : { temperature: 0.2 };
 }
 
 export async function chat(messages: { role: 'user' | 'assistant'; text: string }[], asOfIn?: string) {
+  const started = Date.now();
+  const BUDGET_MS = 50_000;
   const data = await loadData();
   const asOf = validDate(asOfIn) ?? latestDataDate(data);
   const ctx: Ctx = { data, asOf, proposals: [] };
   const contents: any[] = messages.slice(-16).map((m) => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.text }] }));
   const toolLog: any[] = [];
-  const models = [...new Set([process.env.GEMINI_MODEL, ...MODEL_FALLBACKS].filter(Boolean) as string[])];
+  const attempts: any[] = [];
+  const models = modelOrder();
   let modelIdx = 0;
-  for (let step = 0; step < 10; step++) {
+  const sys = systemPrompt(data, asOf);
+  const done = (reply: string) => ({ reply, tool_calls: toolLog, proposals: ctx.proposals, model: models[modelIdx], as_of: asOf, debug: { attempts, elapsed_ms: Date.now() - started } });
+
+  for (let step = 0; step < 8; step++) {
+    const remaining = BUDGET_MS - (Date.now() - started);
+    const finalOnly = remaining < 14_000 || step === 7;
     let res: any;
     for (;;) {
+      const model = models[modelIdx];
+      const t0 = Date.now();
+      const left = BUDGET_MS - (Date.now() - started);
       try {
-        res = await gemini(models[modelIdx], { systemInstruction: { parts: [{ text: systemPrompt(data, asOf) }] }, contents, tools: [{ functionDeclarations: TOOL_DECLARATIONS }], generationConfig: { temperature: 0.2 } });
+        res = await gemini(model, {
+          systemInstruction: { parts: [{ text: sys }] }, contents,
+          tools: [{ functionDeclarations: TOOL_DECLARATIONS }],
+          toolConfig: finalOnly ? { functionCallingConfig: { mode: 'NONE' } } : undefined,
+          generationConfig: generationConfig(model),
+        }, Math.min(20_000, left));
+        attempts.push({ model, step, ok: true, ms: Date.now() - t0 });
         break;
       } catch (e: any) {
-        const modelIssue = e.status === 400 && /model|not found|not supported/i.test(String(e.message));
-        if ((e.status === 404 || e.status === 429 || e.status === 503 || e.status === 500 || modelIssue) && modelIdx < models.length - 1) { modelIdx++; continue; }
-        if (e.status === 429) throw Object.assign(new Error('The Gemini free-tier rate limit was reached. Wait a minute and try again (or use a paid key).'), { status: 429 });
-        throw e;
+        attempts.push({ model, step, ok: false, status: e.status ?? null, ms: Date.now() - t0, error: String(e.message).slice(0, 160) });
+        if (e.code !== 'no_key') markBad(model, e.status ?? null, String(e.message));
+        const modelIssue = e.status === 400 && /model|not found|not supported|thinking/i.test(String(e.message));
+        const retryable = e.status === 404 || e.status === 429 || e.status === 500 || e.status === 503 || e.status === 504 || modelIssue;
+        if (retryable && modelIdx < models.length - 1 && Date.now() - started < BUDGET_MS - 6_000) { modelIdx++; continue; }
+        if (e.status === 429) throw Object.assign(new Error('The Gemini free-tier rate limit was reached for every available model. Wait a minute and try again.'), { status: 429 });
+        if (e.code === 'no_key') throw e;
+        throw Object.assign(new Error(`Gemini request failed: ${e.message}`), { status: 502 });
       }
     }
     const cand = res?.candidates?.[0];
     const parts: any[] = cand?.content?.parts ?? [];
     const calls = parts.filter((p) => p.functionCall);
-    if (!calls.length) {
+    if (!calls.length || finalOnly) {
       const text = parts.filter((p) => p.text && !p.thought).map((p) => p.text).join('').trim();
-      return { reply: text || (cand?.finishReason ? `The model stopped (${cand.finishReason}) without an answer. Please rephrase.` : 'No answer returned.'), tool_calls: toolLog, proposals: ctx.proposals, model: models[modelIdx], as_of: asOf };
+      return done(text || (cand?.finishReason ? `The model stopped (${cand.finishReason}) without an answer. Please rephrase.` : 'No answer returned. Please try again.'));
     }
     contents.push(cand.content);
     const responses = [];
@@ -276,5 +324,25 @@ export async function chat(messages: { role: 'user' | 'assistant'; text: string 
     }
     contents.push({ role: 'user', parts: responses });
   }
-  return { reply: 'I needed too many steps for this question. Please narrow it down (for example a single campaign, date or deal).', tool_calls: toolLog, proposals: ctx.proposals, model: models[modelIdx], as_of: asOf };
+  return done('I needed too many steps for this question. Please narrow it down (a single campaign, date or deal).');
+}
+
+/** Diagnostics: which Gemini models this key can use (names and status only; never the key). */
+export async function diagnoseModels() {
+  const key = process.env.GEMINI_API_KEY;
+  if (!key) return { key_set: false };
+  let available: string[] = [];
+  try {
+    const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200', { headers: { 'x-goog-api-key': key } });
+    const j = await r.json();
+    available = (j.models ?? []).filter((m: any) => (m.supportedGenerationMethods ?? []).includes('generateContent')).map((m: any) => String(m.name).replace('models/', '')).filter((n: string) => /flash|pro/.test(n));
+  } catch { /* ignore */ }
+  const candidates = [...new Set([process.env.GEMINI_MODEL, ...MODEL_FALLBACKS].filter(Boolean) as string[])];
+  const tests = [];
+  for (const m of candidates) {
+    const t0 = Date.now();
+    try { await gemini(m, { contents: [{ role: 'user', parts: [{ text: 'Reply with OK.' }] }], generationConfig: { ...generationConfig(m), maxOutputTokens: 20 } }, 15_000); tests.push({ model: m, ok: true, ms: Date.now() - t0 }); }
+    catch (e: any) { tests.push({ model: m, ok: false, status: e.status ?? null, ms: Date.now() - t0, error: String(e.message).slice(0, 200) }); }
+  }
+  return { key_set: true, configured_model: process.env.GEMINI_MODEL ?? null, available_models: available, tests };
 }

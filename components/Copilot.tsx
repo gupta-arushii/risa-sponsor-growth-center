@@ -4,7 +4,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { api } from './ui';
 
-type Msg = { role: 'user' | 'assistant'; text: string; tool_calls?: any[]; proposals?: any[]; model?: string; as_of?: string; error?: boolean; note?: boolean };
+type Msg = { role: 'user' | 'assistant'; text: string; tool_calls?: any[]; proposals?: any[]; model?: string; as_of?: string; error?: boolean; note?: boolean; debug?: any };
 
 const SUGGESTIONS = [
   'Where is our biggest bottleneck right now, and what should we do this week?',
@@ -32,7 +32,7 @@ export default function Copilot({ asOf, latest, configured, onChanged, prefill, 
     setMsgs(next); setInput(''); setBusy(true);
     try {
       const r = await api('/api/chat', 'POST', { asOf, messages: next.map((m) => ({ role: m.role, text: m.text })) });
-      setMsgs([...next, { role: 'assistant', text: r.reply, tool_calls: r.tool_calls, proposals: r.proposals, model: r.model, as_of: r.as_of }]);
+      setMsgs([...next, { role: 'assistant', text: r.reply, tool_calls: r.tool_calls, proposals: r.proposals, model: r.model, as_of: r.as_of, debug: r.debug }]);
     } catch (e: any) {
       setMsgs([...next, { role: 'assistant', text: `**Copilot error:** ${e.message}`, error: true }]);
     } finally { setBusy(false); }
@@ -86,7 +86,7 @@ export default function Copilot({ asOf, latest, configured, onChanged, prefill, 
                     <ul className="mt-1 space-y-0.5">
                       {m.tool_calls.map((t, j) => <li key={j} className="break-all font-mono">{t.ok ? '✓' : '✗'} {t.name}({JSON.stringify(t.args)}){t.rows != null ? ` → ${t.rows} rows` : ''}{t.error ? ` — ${t.error}` : ''}</li>)}
                     </ul>
-                    {m.model && <p className="mt-1">Model: {m.model}</p>}
+                    {m.model && <p className="mt-1">Model: {m.model}{m.debug?.elapsed_ms ? ` · ${(m.debug.elapsed_ms / 1000).toFixed(1)}s` : ''}{m.debug?.attempts?.some((a: any) => !a.ok) ? ` · fallbacks: ${m.debug.attempts.filter((a: any) => !a.ok).map((a: any) => `${a.model} (${a.status ?? 'err'})`).join(', ')}` : ''}</p>}
                   </details>
                 )}
                 {m.proposals && m.proposals.map((p) => {
