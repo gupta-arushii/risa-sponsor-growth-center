@@ -225,16 +225,52 @@ function istStr(v: any) {
   return new Date(t).toISOString().slice(0, 16).replace('T', ' ') + ' IST';
 }
 
-const MODEL_FALLBACKS = ['gemini-2.5-flash', 'gemini-flash-latest', 'gemini-2.5-flash-lite', 'gemini-flash-lite-latest'];
-declare global { var __geminiBad: Map<string, number> | undefined; }
+// Model choice: Google retires model names over time (e.g. 2.5 models are closed to new keys), so the
+// app asks the API which models this key can use and prefers the newest stable Flash model, then
+// the Flash alias, then Flash-Lite. Failing models are skipped for a while (see markBad).
+const STATIC_FALLBACKS = ['gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-flash-latest', 'gemini-3.5-flash-lite', 'gemini-flash-lite-latest'];
+declare global {
+  var __geminiBad: Map<string, number> | undefined;
+  var __geminiModels: { at: number; list: string[] } | undefined;
+  var __geminiNoThinkCfg: Set<string> | undefined;
+}
 const bad = () => (global.__geminiBad ??= new Map<string, number>());
+const noThink = () => (global.__geminiNoThinkCfg ??= new Set<string>());
 function markBad(model: string, status: number | null, message: string) {
-  // Skip a model that just failed for a while, so later questions go straight to one that works.
-  const ms = status === 429 ? (/limit: 0|per day|PerDay/i.test(message) ? 30 * 60_000 : 90_000) : status === 504 ? 3 * 60_000 : 10 * 60_000;
+  const ms = status === 429 ? (/limit: 0|per day|PerDay/i.test(message) ? 30 * 60_000 : 90_000) : status === 504 || status === 503 ? 2 * 60_000 : 10 * 60_000;
   bad().set(model, Date.now() + ms);
 }
-function modelOrder() {
-  const all = [...new Set([process.env.GEMINI_MODEL, ...MODEL_FALLBACKS].filter(Boolean) as string[])];
+const version = (n: string) => parseFloat(/^gemini-(\d+(?:\.\d+)?)-/.exec(n)?.[1] ?? '0');
+
+async function availableModels(): Promise<string[] | null> {
+  const key = process.env.GEMINI_API_KEY;
+  if (!key) return null;
+  const c = global.__geminiModels;
+  if (c && Date.now() - c.at < 60 * 60_000) return c.list;
+  try {
+    const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), 5000);
+    const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=300', { headers: { 'x-goog-api-key': key }, signal: ctrl.signal });
+    clearTimeout(t);
+    const j = await r.json();
+    const list = (j.models ?? []).filter((m: any) => (m.supportedGenerationMethods ?? []).includes('generateContent')).map((m: any) => String(m.name).replace('models/', ''));
+    if (list.length) global.__geminiModels = { at: Date.now(), list };
+    return list.length ? list : null;
+  } catch { return null; }
+}
+
+function rankModels(avail: string[] | null): string[] {
+  if (!avail) return STATIC_FALLBACKS;
+  const flash = avail.filter((n) => /^gemini-\d+(\.\d+)?-flash$/.test(n)).sort((a, b) => version(b) - version(a));
+  const lite = avail.filter((n) => /^gemini-\d+(\.\d+)?-flash-lite$/.test(n)).sort((a, b) => version(b) - version(a));
+  const ranked = [...flash.slice(0, 3), 'gemini-flash-latest', ...lite.slice(0, 2), 'gemini-flash-lite-latest'].filter((n) => avail.includes(n));
+  return ranked.length ? ranked : STATIC_FALLBACKS;
+}
+
+async function modelOrder(preferred?: string) {
+  const avail = await availableModels();
+  const ranked = rankModels(avail);
+  const first = [preferred && /flash/.test(preferred) && (!avail || avail.includes(preferred)) ? preferred : null, process.env.GEMINI_MODEL].filter(Boolean) as string[];
+  const all = [...new Set([...first, ...ranked])];
   const now = Date.now();
   const ok = all.filter((m) => (bad().get(m) ?? 0) < now);
   return ok.length ? ok : all;
@@ -259,11 +295,16 @@ async function gemini(model: string, body: any, timeoutMs: number) {
 }
 
 function generationConfig(model: string) {
-  // Bound "thinking" on 2.5 models so multi-step tool use stays inside the serverless time limit.
-  return model.includes('2.5') ? { temperature: 0.2, thinkingConfig: { thinkingBudget: model.includes('lite') ? 0 : 512 } } : { temperature: 0.2 };
+  // Keep "thinking" short so multi-step tool use fits inside the serverless time limit.
+  if (noThink().has(model)) return version(model) >= 3 ? {} : { temperature: 0.2 };
+  const v = version(model);
+  const lite = model.includes('lite');
+  if (v >= 3) return { thinkingConfig: { thinkingLevel: lite ? 'minimal' : 'low' } };
+  if (v >= 2.5) return { temperature: 0.2, thinkingConfig: { thinkingBudget: lite ? 0 : 512 } };
+  return {};
 }
 
-export async function chat(messages: { role: 'user' | 'assistant'; text: string }[], asOfIn?: string) {
+export async function chat(messages: { role: 'user' | 'assistant'; text: string }[], asOfIn?: string, preferredModel?: string) {
   const started = Date.now();
   const BUDGET_MS = 50_000;
   const data = await loadData();
@@ -272,7 +313,7 @@ export async function chat(messages: { role: 'user' | 'assistant'; text: string 
   const contents: any[] = messages.slice(-16).map((m) => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.text }] }));
   const toolLog: any[] = [];
   const attempts: any[] = [];
-  const models = modelOrder();
+  const models = await modelOrder(preferredModel);
   let modelIdx = 0;
   const sys = systemPrompt(data, asOf);
   const done = (reply: string) => ({ reply, tool_calls: toolLog, proposals: ctx.proposals, model: models[modelIdx], as_of: asOf, debug: { attempts, elapsed_ms: Date.now() - started } });
@@ -296,8 +337,9 @@ export async function chat(messages: { role: 'user' | 'assistant'; text: string 
         break;
       } catch (e: any) {
         attempts.push({ model, step, ok: false, status: e.status ?? null, ms: Date.now() - t0, error: String(e.message).slice(0, 160) });
+        if (e.status === 400 && /thinking/i.test(String(e.message)) && !noThink().has(model)) { noThink().add(model); continue; }
         if (e.code !== 'no_key') markBad(model, e.status ?? null, String(e.message));
-        const modelIssue = e.status === 400 && /model|not found|not supported|thinking/i.test(String(e.message));
+        const modelIssue = e.status === 400 && /model|not found|not supported/i.test(String(e.message));
         const retryable = e.status === 404 || e.status === 429 || e.status === 500 || e.status === 503 || e.status === 504 || modelIssue;
         if (retryable && modelIdx < models.length - 1 && Date.now() - started < BUDGET_MS - 6_000) { modelIdx++; continue; }
         if (e.status === 429) throw Object.assign(new Error('The Gemini free-tier rate limit was reached for every available model. Wait a minute and try again.'), { status: 429 });
@@ -328,21 +370,18 @@ export async function chat(messages: { role: 'user' | 'assistant'; text: string 
 }
 
 /** Diagnostics: which Gemini models this key can use (names and status only; never the key). */
-export async function diagnoseModels() {
+export async function diagnoseModels(extra: string[] = []) {
   const key = process.env.GEMINI_API_KEY;
   if (!key) return { key_set: false };
-  let available: string[] = [];
-  try {
-    const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200', { headers: { 'x-goog-api-key': key } });
-    const j = await r.json();
-    available = (j.models ?? []).filter((m: any) => (m.supportedGenerationMethods ?? []).includes('generateContent')).map((m: any) => String(m.name).replace('models/', '')).filter((n: string) => /flash|pro/.test(n));
-  } catch { /* ignore */ }
-  const candidates = [...new Set([process.env.GEMINI_MODEL, ...MODEL_FALLBACKS].filter(Boolean) as string[])];
-  const tests = [];
-  for (const m of candidates) {
+  const avail = await availableModels();
+  const order = await modelOrder();
+  const candidates = [...new Set([...order, ...extra.filter((m) => /^[a-z0-9.\-]+$/i.test(m)).slice(0, 4)])].slice(0, 9);
+  const tests = await Promise.all(candidates.map(async (m) => {
     const t0 = Date.now();
-    try { await gemini(m, { contents: [{ role: 'user', parts: [{ text: 'Reply with OK.' }] }], generationConfig: { ...generationConfig(m), maxOutputTokens: 20 } }, 15_000); tests.push({ model: m, ok: true, ms: Date.now() - t0 }); }
-    catch (e: any) { tests.push({ model: m, ok: false, status: e.status ?? null, ms: Date.now() - t0, error: String(e.message).slice(0, 200) }); }
-  }
-  return { key_set: true, configured_model: process.env.GEMINI_MODEL ?? null, available_models: available, tests };
+    try {
+      await gemini(m, { contents: [{ role: 'user', parts: [{ text: 'Reply with OK.' }] }], generationConfig: generationConfig(m) }, 15_000);
+      return { model: m, ok: true, ms: Date.now() - t0 };
+    } catch (e: any) { return { model: m, ok: false, status: e.status ?? null, ms: Date.now() - t0, error: String(e.message).slice(0, 200) }; }
+  }));
+  return { key_set: true, configured_model: process.env.GEMINI_MODEL ?? null, preference_order: order, flash_models_available: (avail ?? []).filter((n) => /flash/.test(n)), tests };
 }

@@ -183,7 +183,7 @@ Always-on guardrails in the product: deals idle for **14+ days** are flagged (20
 1. Push this folder to a GitHub repo.
 2. On Vercel: **Add New → Project → Import** the repo (framework is auto-detected as Next.js).
 3. In the project: **Storage → Create Database → Neon (Postgres)**, connect it to the project. This sets `DATABASE_URL` automatically.
-4. **Settings → Environment Variables:** add `GEMINI_API_KEY` (from Google AI Studio). Optional: `GEMINI_MODEL` (default `gemini-2.5-flash`, with automatic fallbacks).
+4. **Settings → Environment Variables:** add `GEMINI_API_KEY` (from Google AI Studio). Optional: `GEMINI_MODEL` to pin a model. By default the app asks the API which models the key can use, prefers the newest stable Flash model, and falls back to the Flash alias and then Flash-Lite.
 5. **Redeploy.** On first request the app creates its tables and loads the original dataset.
 6. Optional check: open `/api/diag` to see which Gemini models the key can use (model names and status only; the key is never shown). The copilot automatically skips models that are rate-limited or unavailable.
 
@@ -222,5 +222,5 @@ npm run test:engine          # engine checks (needs DATABASE_URL)
 - **Small samples:** stage probabilities are Laplace-smoothed, and with 24 warm and 8 cold closed deals they are directional. Experiments use decision thresholds rather than significance tests.
 - **Attribution** is observational (the source campaign recorded on the record); campaign differences may partly reflect different brands.
 - Edits are stamped at the selected as-of date. Editing at an early date does not override versions recorded later in the original history.
-- Gemini's free tier has per-minute and per-day request limits. Heavy testing can hit them; the app then falls back to other Flash models and shows a clear message.
+- Gemini's free tier has per-minute and per-day request limits, and Google retires model names over time (2.5 models are already closed to new keys). The app discovers the available models at runtime, skips ones that are rate-limited or overloaded, and shows which model answered in each reply's "Data used" drawer.
 - There are no user accounts: anyone with the link can edit (Activity log + Reset mitigate this). Real use would need authentication.
